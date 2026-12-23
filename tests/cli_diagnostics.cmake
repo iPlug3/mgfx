@@ -1,0 +1,236 @@
+# cmake -DCLI=build/cli/mgfx -P tests/cli_diagnostics.cmake
+cmake_minimum_required(VERSION 3.20)
+get_filename_component(CLI "${CLI}" ABSOLUTE)
+string(RANDOM LENGTH 12 id)
+set(work "${CMAKE_CURRENT_BINARY_DIR}/cli diagnostics ${id}")
+file(MAKE_DIRECTORY "${work}")
+set(ENV{SDL_VIDEO_DRIVER} "mgfx-no-such-driver")
+unset(ENV{DISPLAY})
+unset(ENV{WAYLAND_DISPLAY})
+
+function(check expected)
+  execute_process(COMMAND "${CLI}" ${ARGN} WORKING_DIRECTORY "${work}" RESULT_VARIABLE status
+    OUTPUT_VARIABLE stdout ERROR_VARIABLE stderr TIMEOUT 20 ENCODING UTF-8
+    OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_STRIP_TRAILING_WHITESPACE)
+  if(NOT "${status}" STREQUAL "${expected}")
+    message(FATAL_ERROR "${ARGN} exited ${status}\n${stdout}\n${stderr}")
+  endif()
+  set(out "${stdout}" PARENT_SCOPE)
+  set(err "${stderr}" PARENT_SCOPE)
+endfunction()
+
+function(expect json key value)
+  string(JSON actual GET "${json}" "${key}")
+  if(NOT "${actual}" STREQUAL "${value}")
+    message(FATAL_ERROR "Expected ${key} = ${value}, got ${actual} in ${json}")
+  endif()
+endfunction()
+
+function(failure code)
+  check(1 ${ARGN} --diagnostics=json)
+  if(err MATCHES "\n")
+    message(FATAL_ERROR "Expected a single JSON record, got ${err}")
+  endif()
+  expect("${err}" schemaVersion 1)
+  expect("${err}" severity error)
+  expect("${err}" code "${code}")
+  string(JSON message GET "${err}" message)
+  if(message STREQUAL "")
+    message(FATAL_ERROR "Missing diagnostic message")
+  endif()
+  set(record "${err}" PARENT_SCOPE)
+endfunction()
+
+check(0 --version)
+string(REPLACE "mgfx " "" version "${out}")
+check(0 types)
+file(READ "${CMAKE_CURRENT_LIST_DIR}/../types/mgfx.d.ts" declarations)
+string(STRIP "${declarations}" declarations)
+if(NOT out STREQUAL declarations OR NOT err STREQUAL "")
+  message(FATAL_ERROR "mgfx types did not reproduce the runtime declarations")
+endif()
+failure(usage types --bogus)
+check(0 capabilities --json)
+if(NOT err STREQUAL "" OR out MATCHES "\n")
+  message(FATAL_ERROR "Expected only the capability object: ${out}\n${err}")
+endif()
+expect("${out}" schemaVersion 1)
+expect("${out}" version "${version}")
+string(JSON engine GET "${out}" engine)
+if(NOT engine MATCHES "^(quickjs|jsc|v8)$")
+  message(FATAL_ERROR "Unexpected JS engine: ${engine}")
+endif()
+string(JSON backends GET "${out}" backends)
+expect("${backends}" 0 gpu)
+expect("${backends}" 1 raster)
+string(JSON features GET "${out}" features)
+foreach(key canvas2d webgpu webgl webAudio camera midi abletonLink svg paragraph sfx videoPlayback webview imgui inputReplay staticImports)
+  string(JSON type TYPE "${features}" "${key}")
+  if(NOT type STREQUAL "BOOLEAN")
+    message(FATAL_ERROR "Expected boolean ${key}")
+  endif()
+endforeach()
+expect("${features}" canvas2d ON)
+expect("${features}" inputReplay ON)
+foreach(option CAMERA WEBGL LABSOUND VIDEO LINK MIDI)
+  if(DEFINED ${option})
+    string(TOLOWER "${option}" key)
+    if(option STREQUAL "LABSOUND")
+      set(key webAudio)
+    elseif(option STREQUAL "VIDEO")
+      set(key videoPlayback)
+    elseif(option STREQUAL "LINK")
+      set(key abletonLink)
+    endif()
+    if(${option})
+      expect("${features}" "${key}" ON)
+    else()
+      expect("${features}" "${key}" OFF)
+    endif()
+  endif()
+endforeach()
+check(1 capabilities --json --bogus)
+expect("${err}" code usage)
+check(0 capabilities)
+if(NOT out MATCHES "${engine}" OR NOT out MATCHES "raster")
+  message(FATAL_ERROR "Missing human-readable capabilities")
+endif()
+
+file(WRITE "${work}/good.js" "console.log('normal output');")
+file(MAKE_DIRECTORY "${work}/src")
+file(WRITE "${work}/src/broken.js" "const first = 1;\nconst bad = ;")
+file(WRITE "${work}/bad.bundle" "invalid")
+file(WRITE "${work}/bad.events" "# input\n2 invalid")
+file(WRITE "${work}/throw.js" [=[
+requestAnimationFrame(() => requestAnimationFrame(() => {
+    throw Error('quoted "value"\nline two\\path\tπ');
+}));
+]=])
+file(WRITE "${work}/console.js" [=[
+console.log("hello");
+console.warn("one\ntwo");
+console.error("three");
+]=])
+set(raster --backend raster --frames 2)
+# Check the actual script bindings without joining a Link session or opening MIDI ports.
+file(WRITE "${work}/features.js" "const features = ${features};\n" [=[
+if (mgfx.clock.linkAvailable !== features.abletonLink ||
+    (typeof navigator.requestMIDIAccess === 'function') !== features.midi ||
+    (typeof VideoPlayer === 'function') !== features.videoPlayback)
+    throw Error('Capabilities disagree with script bindings');
+if (features.abletonLink && !(mgfx.clock.capture().bpm > 0)) throw Error('Missing clock');
+if (features.videoPlayback) {
+    const video = new VideoPlayer();
+    if (video.open('missing.mp4') || !video.error) throw Error('Expected missing video');
+    video.close();
+    if (video.error || video.frame.complete) throw Error('Video did not close');
+}
+]=])
+check(0 run features.js ${raster})
+if(VIDEO AND (NOT APPLE OR VIDEO_BACKEND STREQUAL "mpv"))
+  # A white YUV4MPEG frame exercises the installed libmpv, including DLL
+  # extraction on Windows. The unseeded raster runner keeps Date.now in real time.
+  string(ASCII 235 white)
+  string(ASCII 128 neutral)
+  string(REPEAT "${white}" 256 y)
+  string(REPEAT "${neutral}" 128 uv)
+  file(WRITE "${work}/white.y4m" "YUV4MPEG2 W16 H16 F10:1 Ip A1:1 C420jpeg\nFRAME\n${y}${uv}")
+  file(WRITE "${work}/movie.js" [=[
+const movie = new VideoPlayer();
+if (!movie.open('white.y4m', false)) throw Error(movie.error);
+const deadline = Date.now() + 5000;
+while (!movie.update()) {
+    if (movie.error || Date.now() >= deadline) throw Error(movie.error || 'Video frame timeout');
+}
+if (!movie.paused || movie.frame.width !== 16 || movie.frame.height !== 16)
+    throw Error('Unexpected video frame');
+ctx.drawImage(movie.frame, 0, 0);
+movie.close();
+]=])
+  check(0 run movie.js ${raster} --width 16 --height 16 --screenshot movie.png)
+  file(WRITE "${work}/pixels.js" [=[
+const pixel = loadImageData('movie.png').data.slice(4 * (8 * 16 + 8), 4 * (8 * 16 + 9));
+if (pixel.length !== 4 || pixel.some(v => v < 220)) throw Error('Expected white video');
+]=])
+  check(0 run pixels.js ${raster})
+endif()
+check(0 run good.js ${raster} --diagnostics=json)
+if(NOT out STREQUAL "normal output" OR NOT err STREQUAL "")
+  message(FATAL_ERROR "Unexpected output from successful run: ${out} / ${err}")
+endif()
+check(0 run console.js ${raster} --diagnostics json)
+if(NOT out STREQUAL "hello")
+  message(FATAL_ERROR "Console output lost")
+endif()
+string(REPLACE "\n" ";" lines "${err}")
+list(LENGTH lines count)
+if(NOT count EQUAL 2)
+  message(FATAL_ERROR "Expected two JSON lines: ${err}")
+endif()
+list(GET lines 0 warning)
+list(GET lines 1 error)
+expect("${warning}" code console)
+expect("${warning}" severity warning)
+expect("${warning}" message "one\ntwo")
+expect("${error}" severity error)
+
+failure(usage run good.js --bogus)
+failure(usage run good.js ${raster} --width -1)
+failure(input run missing.js ${raster})
+expect("${record}" file missing.js)
+if(APPLE)
+  # With an invalid video driver, window creation must fail before ImGui
+  # initialization. A child terminated by a signal has a different exit code.
+  check(1 run good.js --backend gpu --headless --frames 1 --diagnostics=json)
+  if(NOT err MATCHES [=["severity":"error","code":"native"]=])
+    message(FATAL_ERROR "Missing native startup diagnostic: ${err}")
+  endif()
+endif()
+failure(input run good.js ${raster} --events bad.events)
+expect("${record}" line 2)
+failure(bundle run bad.bundle)
+failure(compile compile missing.js --bundle-only)
+failure(capture run good.js ${raster} --screenshot missing/image.png)
+failure(javascript run src/broken.js ${raster})
+if(engine MATCHES "^(quickjs|jsc)$")
+  expect("${record}" file src/broken.js)
+  expect("${record}" line 2)
+endif()
+failure(javascript run throw.js ${raster} -q)
+expect("${record}" frame 2)
+if(engine MATCHES "^(quickjs|jsc)$")
+  expect("${record}" line 2)
+  expect("${record}" file throw.js)
+endif()
+string(JSON imports GET "${features}" staticImports)
+if(engine STREQUAL "quickjs")
+  expect("${features}" staticImports ON)
+  expect("${record}" message "Error: quoted \"value\"\nline two\\path\tπ")
+  string(JSON column GET "${record}" column)
+  string(JSON stack GET "${record}" stack)
+  if(column LESS 1 OR NOT stack MATCHES "throw.js")
+    message(FATAL_ERROR "Missing JS source information")
+  endif()
+endif()
+if(imports)
+  file(WRITE "${work}/src/import.js" "import './broken.js';")
+  failure(compile compile src/import.js --bundle-only)
+  expect("${record}" file src/broken.js)
+  expect("${record}" line 2)
+endif()
+check(0 compile throw.js --bundle-only -o test.bundle --diagnostics=json)
+failure(javascript run test.bundle ${raster})
+expect("${record}" frame 2)
+check(1 run throw.js ${raster})
+if(NOT err MATCHES "JS Error" OR err MATCHES "schemaVersion")
+  message(FATAL_ERROR "Default text diagnostics changed: ${err}")
+endif()
+check(0 compile throw.js -o standalone --diagnostics=json)
+set(CLI "${work}/standalone")
+if(WIN32)
+  string(APPEND CLI ".exe")
+endif()
+failure(javascript ${raster})
+expect("${record}" frame 2)
+file(REMOVE_RECURSE "${work}")
+message(STATUS "CLI capabilities and diagnostics passed")

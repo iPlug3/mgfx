@@ -1,0 +1,504 @@
+name: Native build
+
+# Builds the library, every example and js_canvas_demo (the script runner) on
+# macOS, Windows and Linux, and in a second job the mgfx CLI (tools/cli/README.md).
+# Each platform's binaries are uploaded as workflow artifacts; pushing a v* tag
+# also attaches them to a GitHub release. The published sources have no examples:
+# there, the first job only builds the library.
+
+# Changes to documentation only do not start a run. Not '**.md': some examples
+# embed Markdown files.
+on:
+  pull_request:
+    paths-ignore:
+      - '*.md'
+      - 'docs/**'
+      - '.claude/**'
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths-ignore:
+      - '*.md'
+      - 'docs/**'
+      - '.claude/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: write  # pruning superseded caches
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos
+            os: macos-26
+            platform: mac
+            arch: ARM64
+          - name: windows
+            os: windows-2022
+            platform: win
+            arch: X64
+          - name: linux
+            os: ubuntu-24.04
+            platform: linux
+            arch: X64
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 500M
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+      DEPS_PREFIX: native-deps-${{ matrix.platform }}-${{ matrix.arch }}-
+      OBJECTS_PREFIX: native-objects-${{ matrix.platform }}-${{ matrix.arch }}-
+      PACKAGE: mgfx-examples-${{ matrix.platform }}-${{ matrix.arch }}
+      ARCHIVE_EXT: ${{ matrix.platform == 'win' && 'zip' || 'tar.gz' }}
+      SAVE_CACHES: ${{ github.ref == 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Fetch submodules over HTTPS
+        shell: bash
+        run: |
+          git -c url."https://github.com/".insteadOf=git@github.com: submodule update --init --depth 1 -- modules
+          git -C modules/jsengine -c url."https://github.com/".insteadOf=git@github.com: submodule update --init --depth 1
+
+      - name: Install build tools (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ninja ccache
+
+      - name: Install build tools (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ninja ccache -y --no-progress
+
+      - name: Install build tools and libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build pkg-config clang ccache python3 \
+            libasound2-dev libpulse-dev libaudio-dev libfribidi-dev libjack-dev \
+            libsndio-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxfixes-dev libxi-dev libxss-dev libxtst-dev libxkbcommon-dev \
+            libdrm-dev libgbm-dev libgl1-mesa-dev libgles2-mesa-dev libegl1-mesa-dev \
+            libdbus-1-dev libibus-1.0-dev libudev-dev libthai-dev \
+            libfontconfig1-dev libfreetype-dev libglu1-mesa-dev \
+            libx11-xcb-dev libxcb1-dev libxcb-xkb-dev \
+            libpipewire-0.3-dev libwayland-dev libdecor-0-dev liburing-dev \
+            libwebkit2gtk-4.1-dev
+
+      - name: Resolve dependency cache path
+        shell: bash
+        run: |
+          dir="$(cd .. && pwd)/mgfx-cache/${{ matrix.platform }}"
+          [ "$RUNNER_OS" = Windows ] && dir=$(cygpath -m "$dir")
+          echo "DEPS_CACHE=$dir" >> "$GITHUB_ENV"
+          echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
+      # Caches are restored everywhere but saved only from main, or when
+      # nothing could be restored (a new platform or a pruned cache): caches
+      # saved on a PR branch are visible only to that branch and would push
+      # main's out of the 10 GB budget.
+      #
+      # Prebuilt Skia and the other FetchContent downloads. A stale entry is
+      # still worth restoring: FetchContent fetches only what changed.
+      - uses: actions/cache/restore@v5
+        id: deps
+        with:
+          path: |
+            ${{ env.DEPS_CACHE }}/*-src
+            ${{ env.DEPS_CACHE }}/*-subbuild
+          key: ${{ env.DEPS_PREFIX }}${{ hashFiles('cmake/FetchSkia.cmake', 'cmake/FetchCmark.cmake') }}
+          restore-keys: ${{ env.DEPS_PREFIX }}
+
+      - uses: actions/cache/restore@v5
+        id: objects
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ env.OBJECTS_PREFIX }}${{ github.sha }}
+          restore-keys: ${{ env.OBJECTS_PREFIX }}
+
+      - name: Reset ccache statistics
+        run: ccache --zero-stats
+
+      - name: Configure and build (macOS, Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          extra=()
+          if [ "$RUNNER_OS" = Linux ]; then
+            extra+=(-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++)
+          fi
+          cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DFETCHCONTENT_BASE_DIR="$DEPS_CACHE" \
+            -DBUILD_TESTING=OFF -DJSENGINE_BUILD_TESTS=OFF \
+            -DMGFX_FETCH_SPONZA=OFF "${extra[@]}"
+          cmake --build build/ci
+
+      # Static, as build.bat builds it: one .exe per example, plus icudtl.dat.
+      - name: Configure and build (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ ^
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache ^
+            -DFETCHCONTENT_BASE_DIR="%DEPS_CACHE%" ^
+            -DMGFX_STATIC=ON -DBUILD_TESTING=OFF -DJSENGINE_BUILD_TESTS=OFF ^
+            -DMGFX_FETCH_SPONZA=OFF || exit /b 1
+          cmake --build build/ci
+
+      # Saved even when the build fails, so the next attempt starts warm.
+      # Drop the entries this run did not use, so the cache holds one build
+      # and does not grow until CCACHE_MAXSIZE.
+      - name: Trim ccache to this build
+        if: always() && (env.SAVE_CACHES == 'true' || steps.objects.outputs.cache-matched-key == '')
+        shell: bash
+        run: |
+          ccache --evict-older-than "$(( $(date +%s) - JOB_START + 60 ))s"
+          ccache --show-stats --verbose
+      - uses: actions/cache/save@v5
+        if: always() && (env.SAVE_CACHES == 'true' || steps.objects.outputs.cache-matched-key == '')
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.objects.outputs.cache-primary-key }}
+      - uses: ./.github/actions/prune-caches
+        if: always() && env.SAVE_CACHES == 'true'
+        with:
+          prefix: ${{ env.OBJECTS_PREFIX }}
+          keep: ${{ steps.objects.outputs.cache-primary-key }}
+
+      - uses: actions/cache/save@v5
+        if: >-
+          always() && steps.deps.outputs.cache-hit != 'true' &&
+          (env.SAVE_CACHES == 'true' || steps.deps.outputs.cache-matched-key == '')
+        with:
+          path: |
+            ${{ env.DEPS_CACHE }}/*-src
+            ${{ env.DEPS_CACHE }}/*-subbuild
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+      - uses: ./.github/actions/prune-caches
+        if: always() && env.SAVE_CACHES == 'true' && steps.deps.outputs.cache-hit != 'true'
+        with:
+          prefix: ${{ env.DEPS_PREFIX }}
+          keep: ${{ steps.deps.outputs.cache-primary-key }}
+
+      # Use Windows bsdtar for ZIP support. Git Bash's GNU tar cannot write ZIP.
+      # On Unix, a tarball preserves executable bits through artifact uploads.
+      - name: Package binaries
+        if: hashFiles('examples/CMakeLists.txt') != ''
+        shell: bash
+        run: |
+          mkdir -p dist
+          archiver=tar
+          if [ "$RUNNER_OS" = Windows ]; then archiver="$(cygpath -u "$SYSTEMROOT")/System32/tar.exe"; fi
+          "$archiver" -acf "dist/$PACKAGE.$ARCHIVE_EXT" -C build/ci \
+            --exclude=CMakeFiles --exclude=_deps --exclude=Testing --exclude=header-checks \
+            --exclude='*.o' --exclude='*.obj' --exclude='*.a' --exclude='*.lib' --exclude='*.pdb' \
+            --exclude='*.ninja' --exclude='.ninja_*' --exclude='*.cmake' \
+            --exclude=CMakeCache.txt --exclude=compile_commands.json .
+          ls -lh dist
+
+      # Run from an extracted copy with the build tree moved away, so a
+      # library found only through a build-tree path fails here.
+      - name: Check the packaged binaries start
+        if: hashFiles('examples/CMakeLists.txt') != ''
+        shell: bash
+        run: |
+          mv build/ci build/ci-moved
+          mkdir relocated
+          (cd relocated && cmake -E tar xf "../dist/$PACKAGE.$ARCHIVE_EXT")
+          for name in triangle_demo js_canvas_demo; do
+            exe=relocated/$name
+            [ "$RUNNER_OS" = Windows ] && exe=$exe.exe
+            test -x "$exe"
+            "$exe" --help > /dev/null
+            echo "$name starts"
+          done
+          mv build/ci-moved build/ci
+
+      - uses: actions/upload-artifact@v5
+        if: hashFiles('examples/CMakeLists.txt') != ''
+        with:
+          name: ${{ env.PACKAGE }}
+          path: dist/${{ env.PACKAGE }}.${{ env.ARCHIVE_EXT }}
+          compression-level: 0  # already compressed
+          retention-days: 14
+          if-no-files-found: error
+
+  # The mgfx CLI is configured on its own (MGFX_BUILD_CLI: static MGFX,
+  # camera, ANGLE WebGL and LabSound) with video playback, Link and MIDI.
+  cli:
+    name: cli (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: write  # pruning superseded caches
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos
+            os: macos-26
+            platform: mac
+            arch: ARM64
+          - name: windows
+            os: windows-2022
+            platform: win
+            arch: X64
+          - name: linux
+            os: ubuntu-24.04
+            platform: linux
+            arch: X64
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 500M
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+      # Same downloads as the build job, which saves them. ANGLE and LabSound
+      # are small and fetched on each run.
+      DEPS_PREFIX: native-deps-${{ matrix.platform }}-${{ matrix.arch }}-
+      OBJECTS_PREFIX: native-cli-objects-${{ matrix.platform }}-${{ matrix.arch }}-
+      SAVE_CACHES: ${{ github.ref == 'refs/heads/main' }}
+      PACKAGE: mgfx-cli-${{ matrix.platform }}-${{ matrix.arch }}
+      ARCHIVE_EXT: ${{ matrix.platform == 'win' && 'zip' || 'tar.gz' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Fetch submodules over HTTPS
+        shell: bash
+        run: |
+          git -c url."https://github.com/".insteadOf=git@github.com: submodule update --init --depth 1 -- modules
+          git -C modules/jsengine -c url."https://github.com/".insteadOf=git@github.com: submodule update --init --depth 1
+
+      - name: Install build tools (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ninja ccache
+
+      - name: Install build tools (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ninja ccache -y --no-progress
+
+      - name: Prepare libmpv SDK (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = "$env:RUNNER_TEMP/mpv-dev.7z"
+          $sdk = "$env:RUNNER_TEMP/mpv-dev"
+          Invoke-WebRequest -OutFile $archive -Uri 'https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z'
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '9f7cb0c52e4e1297aa5ab2e33fe59273b81646a8d93b9361042d8d4c875d3af5') {
+            throw 'Unexpected mpv-dev archive checksum'
+          }
+          7z x $archive "-o$sdk" -y
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $header = Get-ChildItem $sdk -Recurse -Filter render.h | Where-Object { $_.Directory.Name -eq 'mpv' }
+          $dll = Get-ChildItem $sdk -Recurse -Filter libmpv-2.dll
+          if ($header.Count -ne 1 -or $dll.Count -ne 1) { throw 'Incomplete mpv SDK' }
+          "MPV_INCLUDE_DIR=$($header.Directory.Parent.FullName)" >> $env:GITHUB_ENV
+          "MPV_DLL=$($dll.FullName)" >> $env:GITHUB_ENV
+
+          # libmpv imports vulkan-1.dll even when using the software renderer.
+          # Bundle the loader for machines without a Vulkan driver installation.
+          $runtime = 'VulkanRT-X64-1.4.370.0-Components'
+          $zip = "$env:RUNNER_TEMP/$runtime.zip"
+          Invoke-WebRequest -OutFile $zip -Uri "https://sdk.lunarg.com/sdk/download/1.4.370.0/windows/$runtime.zip"
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'c6da9e9a9cd77302e93fa4d1c5e1bbe7587abad80108d5dbebebe0d9ee9dd82f') {
+            throw 'Unexpected Vulkan runtime archive checksum'
+          }
+          Expand-Archive -Path $zip -DestinationPath $sdk
+          "MPV_VULKAN_RUNTIME=$sdk/$runtime" >> $env:GITHUB_ENV
+
+      - name: Install build tools and libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build pkg-config clang ccache python3 zlib1g-dev ffmpeg libmpv-dev libreaderwriterqueue-dev \
+            libasound2-dev libpulse-dev libaudio-dev libfribidi-dev libjack-dev \
+            libsndio-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxfixes-dev libxi-dev libxss-dev libxtst-dev libxkbcommon-dev \
+            libdrm-dev libgbm-dev libgl1-mesa-dev libgles2-mesa-dev libegl1-mesa-dev \
+            libdbus-1-dev libibus-1.0-dev libudev-dev libthai-dev \
+            libfontconfig1-dev libfreetype-dev libglu1-mesa-dev \
+            libx11-xcb-dev libxcb1-dev libxcb-xkb-dev \
+            libpipewire-0.3-dev libwayland-dev libdecor-0-dev liburing-dev \
+            libwebkit2gtk-4.1-dev
+
+      - name: Resolve dependency cache path
+        shell: bash
+        run: |
+          dir="$(cd .. && pwd)/mgfx-cache/${{ matrix.platform }}"
+          [ "$RUNNER_OS" = Windows ] && dir=$(cygpath -m "$dir")
+          echo "DEPS_CACHE=$dir" >> "$GITHUB_ENV"
+          echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/cache/restore@v5
+        with:
+          path: |
+            ${{ env.DEPS_CACHE }}/*-src
+            ${{ env.DEPS_CACHE }}/*-subbuild
+          key: ${{ env.DEPS_PREFIX }}${{ hashFiles('cmake/FetchSkia.cmake', 'cmake/FetchCmark.cmake') }}
+          restore-keys: ${{ env.DEPS_PREFIX }}
+
+      - uses: actions/cache/restore@v5
+        id: objects
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ env.OBJECTS_PREFIX }}${{ github.sha }}
+          restore-keys: ${{ env.OBJECTS_PREFIX }}
+
+      - name: Reset ccache statistics
+        run: ccache --zero-stats
+
+      - name: Configure and build (macOS, Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          extra=()
+          if [ "$RUNNER_OS" = Linux ]; then
+            extra+=(-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++)
+          fi
+          cmake -S . -B build/cli -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DFETCHCONTENT_BASE_DIR="$DEPS_CACHE" \
+            -DMGFX_ENABLE_VIDEO=ON -DMGFX_ENABLE_LINK=ON -DMGFX_ENABLE_MIDI=ON \
+            -DMGFX_BUILD_CLI=ON -DMGFX_BUILD_EXAMPLES=OFF \
+            -DBUILD_TESTING=OFF -DJSENGINE_BUILD_TESTS=OFF "${extra[@]}"
+          cmake --build build/cli --target mgfx_cli
+          cmake --install build/cli --component cli --prefix dist/install
+
+      # Use a native import library so /DELAYLOAD works with the embedded DLL.
+      - name: Configure and build (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          >mpv.def echo LIBRARY libmpv-2.dll
+          >>mpv.def echo EXPORTS
+          for /f "tokens=4" %%s in ('dumpbin /nologo /exports "%MPV_DLL%" ^| findstr /c:" mpv_"') do >>mpv.def echo %%s
+          lib /nologo /machine:x64 /def:mpv.def /out:mpv.lib || exit /b 1
+          cmake -S . -B build/cli -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ ^
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache ^
+            -DFETCHCONTENT_BASE_DIR="%DEPS_CACHE%" ^
+            -DMPV_INCLUDE_DIR="%MPV_INCLUDE_DIR%" -DMPV_LIBRARY="%CD%\mpv.lib" -DMGFX_CLI_MPV_DLL="%MPV_DLL%" ^
+            -DMGFX_CLI_VULKAN_RUNTIME="%MPV_VULKAN_RUNTIME%" ^
+            -DMGFX_ENABLE_VIDEO=ON -DMGFX_ENABLE_LINK=ON -DMGFX_ENABLE_MIDI=ON ^
+            -DMGFX_BUILD_CLI=ON -DMGFX_STATIC=ON -DMGFX_BUILD_EXAMPLES=OFF ^
+            -DBUILD_TESTING=OFF -DJSENGINE_BUILD_TESTS=OFF || exit /b 1
+          cmake --build build/cli --target mgfx_cli || exit /b 1
+          cmake --install build/cli --component cli --prefix dist/install
+
+      - name: Trim ccache to this build
+        if: always() && (env.SAVE_CACHES == 'true' || steps.objects.outputs.cache-matched-key == '')
+        shell: bash
+        run: |
+          ccache --evict-older-than "$(( $(date +%s) - JOB_START + 60 ))s"
+          ccache --show-stats --verbose
+      - uses: actions/cache/save@v5
+        if: always() && (env.SAVE_CACHES == 'true' || steps.objects.outputs.cache-matched-key == '')
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.objects.outputs.cache-primary-key }}
+      - uses: ./.github/actions/prune-caches
+        if: always() && env.SAVE_CACHES == 'true'
+        with:
+          prefix: ${{ env.OBJECTS_PREFIX }}
+          keep: ${{ steps.objects.outputs.cache-primary-key }}
+
+      # The archive unpacks to one folder containing only the CLI.
+      - name: Stage the CLI
+        shell: bash
+        run: mv dist/install/bin "dist/$PACKAGE"
+
+      # From the installed copy with the build tree moved away, so a file the
+      # install leaves out fails here. Run raster tests everywhere and
+      # the GPU rendering tests (tests/cli.cmake) on macOS only.
+      - name: Check the installed CLI
+        shell: bash
+        run: |
+          mv build/cli build/cli-moved
+          exe=.exe; [ "$RUNNER_OS" = Windows ] || exe=
+          cli="$PWD/dist/$PACKAGE/mgfx$exe"
+          test "$(ls -A "dist/$PACKAGE")" = "mgfx$exe"
+          "$cli" --version
+          "$cli" run --help > /dev/null
+          work=$(mktemp -d)
+          echo "requestAnimationFrame(() => ctx.fillRect(0, 0, 10, 10));" > "$work/main.js"
+          (cd "$work" && "$cli" compile main.js --bundle-only -o game.bundle && "$cli" compile main.js -o game)
+          test -s "$work/game.bundle"
+          test -x "$work/game$exe"
+          cmake -DCLI="$cli" -DVIDEO=ON -DLINK=ON -DMIDI=ON -P tests/cli_diagnostics.cmake
+          cmake -DCLI="$cli" -P tests/cli_raster.cmake
+          if [ "$RUNNER_OS" = Linux ]; then
+            npm install --prefix "$work" --ignore-scripts esbuild@0.28.2
+            export MGFX_ESBUILD="$work/node_modules/.bin/esbuild"
+          fi
+          python3 tests/cli_tools.py "$cli"
+          if [ "$RUNNER_OS" = Linux ]; then
+            npx --yes --package typescript@5.9.3 tsc -p tests/types
+          fi
+          if [ "$RUNNER_OS" = Linux ] && [ -d examples ]; then
+            npx --yes --package typescript@5.9.3 tsc -p examples/js_canvas/jsconfig.json
+            npx --yes --package typescript@5.9.3 tsc -p examples/typescript
+            "$cli" run build/typescript/sketch.js --backend raster --frames 2 --screenshot "$work/sketch.png"
+            test -s "$work/sketch.png"
+          fi
+          if [ "$RUNNER_OS" = macOS ]; then
+            cmake -DCLI="$cli" -P tests/cli.cmake
+          fi
+          mv build/cli-moved build/cli
+
+      - name: Package the CLI
+        shell: bash
+        run: |
+          archiver=tar
+          if [ "$RUNNER_OS" = Windows ]; then archiver="$(cygpath -u "$SYSTEMROOT")/System32/tar.exe"; fi
+          "$archiver" -acf "dist/$PACKAGE.$ARCHIVE_EXT" -C dist "$PACKAGE"
+          ls -lh dist
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: ${{ env.PACKAGE }}
+          path: dist/${{ env.PACKAGE }}.${{ env.ARCHIVE_EXT }}
+          compression-level: 0  # already compressed
+          retention-days: 14
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, cli]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes
+          gh release upload "$TAG" dist/*.tar.gz dist/*.zip --repo "$GITHUB_REPOSITORY" --clobber
