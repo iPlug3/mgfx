@@ -1,7 +1,5 @@
 # MGFX
 
-![Logo](icon.png)
-
 MGFX is a C++20 graphics framework for audio visual artworks, sketches,
 games and ambitious audio plugin interfaces on macOS, Windows and Linux.
 It uses SDL3 for windows and input, Skia Graphite for 2D drawing, 
@@ -15,7 +13,7 @@ three.js and p5.js.
 
 ## Install the CLI
 
-To write sketches you only need the `mgfx` command, not this repository. You can find example sketches [here](https://github.com/olilarkin/mgfx-examples)
+To write sketches you only need the `mgfx` command, not this repository.
 
 On a Mac with Apple silicon and macOS 26 or later, install it with
 [Homebrew](https://brew.sh).
